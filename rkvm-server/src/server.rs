@@ -53,6 +53,8 @@ pub async fn run(
     let mut previous = 0;
     let mut changed = false;
     let mut pressed_keys = HashSet::new();
+    // Where each held switch key's press was sent, so its release can follow it.
+    let mut switch_key_targets = HashMap::new();
 
     let (events_sender, mut events_receiver) = mpsc::channel(1);
 
@@ -198,10 +200,12 @@ pub async fn run(
             (id, result) = event => match result {
                 Ok(event) => {
                     let mut press = false;
+                    let mut switch_key = None;
 
                     if let Event::Key(KeyEvent { key, down }) = event {
                         if switch_keys.contains(&key) {
                             press = true;
+                            switch_key = Some((key, down));
 
                             match down {
                                 true => pressed_keys.insert(key),
@@ -242,6 +246,18 @@ pub async fn run(
 
                     if press && !propagate_switch_keys {
                         continue;
+                    }
+
+                    // A switch key held across more than one switch must be released where it
+                    // was pressed, or it stays pressed there.
+                    if let Some((key, down)) = switch_key {
+                        if down {
+                            switch_key_targets.insert(key, idx);
+                        } else if let Some(target) = switch_key_targets.remove(&key) {
+                            if target == 0 || clients.contains(target - 1) {
+                                idx = target;
+                            }
+                        }
                     }
 
                     let events = [event]
