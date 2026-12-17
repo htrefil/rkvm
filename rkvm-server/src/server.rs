@@ -67,7 +67,8 @@ pub async fn run(
 
                 // Remove dead clients.
                 clients.retain(|_, (client, _)| !client.is_closed());
-                if !clients.contains(current) {
+                // `current` is 1-based, index 0 is the server.
+                if current != 0 && !clients.contains(current - 1) {
                     current = 0;
                 }
 
@@ -215,13 +216,15 @@ pub async fn run(
 
                     if press {
                         if pressed_keys.len() == switch_keys.len() {
-                            let exists = |idx| idx == 0 || clients.contains(idx - 1);
-                            loop {
-                                current = (current + 1) % (clients.len() + 1);
-                                if exists(current) {
-                                    break;
-                                }
-                            }
+                            // Slab keys are not contiguous after clients disconnect, so pick the
+                            // next live client by key instead of counting up to clients.len().
+                            // Wrap around to the server (index 0) after the last one.
+                            current = clients
+                                .iter()
+                                .filter(|(_, (client, _))| !client.is_closed())
+                                .map(|(key, _)| key + 1)
+                                .find(|&idx| idx > current)
+                                .unwrap_or(0);
 
                             previous = idx;
                             changed = true;
@@ -248,7 +251,7 @@ pub async fn run(
                         .into_iter()
                         .chain(press.then_some(Event::Sync(SyncEvent::All)));
 
-                    // Index 0 - special case to keep the modular arithmetic above working.
+                    // Index 0 - the server itself.
                     if idx == 0 {
                         // We do a try_send() here rather than a "blocking" send in order to prevent deadlocks.
                         // In this scenario, the interceptor task is sending events to the main task,
