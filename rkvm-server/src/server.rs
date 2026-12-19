@@ -1,5 +1,5 @@
 use rand::rngs::SysError;
-use rkvm_input::abs::{AbsAxis, AbsInfo};
+use rkvm_input::abs::{AbsAxis, AbsEvent, AbsInfo};
 use rkvm_input::bus::BusType;
 use rkvm_input::event::Event;
 use rkvm_input::key::{Key, KeyEvent};
@@ -53,6 +53,8 @@ pub async fn run(
     let mut previous = 0;
     let mut changed = false;
     let mut pressed_keys = HashSet::new();
+    // What each target has been sent and not ended yet, per (device, target).
+    let mut held = HashMap::<(usize, usize), Held>::new();
 
     let (events_sender, mut events_receiver) = mpsc::channel(1);
 
@@ -67,6 +69,7 @@ pub async fn run(
 
                 // Remove dead clients.
                 clients.retain(|_, (client, _)| !client.is_closed());
+                held.retain(|&(_, target), _| target == 0 || clients.contains(target - 1));
                 if !clients.contains(current) {
                     current = 0;
                 }
@@ -212,6 +215,8 @@ pub async fn run(
 
                     // Who to send this event to.
                     let mut idx = current;
+                    // The target the input leaves, if this event switches.
+                    let mut left = None;
 
                     if press {
                         if pressed_keys.len() == switch_keys.len() {
@@ -225,6 +230,10 @@ pub async fn run(
 
                             previous = idx;
                             changed = true;
+
+                            if current != idx {
+                                left = Some(idx);
+                            }
 
                             if current != 0 {
                                 tracing::info!(idx = %current, addr = %clients[current - 1].1, "Switched client");
@@ -240,38 +249,18 @@ pub async fn run(
                         }
                     }
 
-                    if press && !propagate_switch_keys {
-                        continue;
+                    if !press || propagate_switch_keys {
+                        let events = [event]
+                            .into_iter()
+                            .chain(press.then_some(Event::Sync(SyncEvent::All)));
+
+                        send(idx, id, events, &devices, &mut clients, &mut held, &mut current).await?;
                     }
 
-                    let events = [event]
-                        .into_iter()
-                        .chain(press.then_some(Event::Sync(SyncEvent::All)));
-
-                    // Index 0 - special case to keep the modular arithmetic above working.
-                    if idx == 0 {
-                        // We do a try_send() here rather than a "blocking" send in order to prevent deadlocks.
-                        // In this scenario, the interceptor task is sending events to the main task,
-                        // while the main task is simultaneously sending events back to the interceptor.
-                        // This creates a classic deadlock situation where both tasks are waiting for each other.
-                        for event in events {
-                            match devices[id].sender.try_send(event) {
-                                Ok(()) | Err(TrySendError::Closed(_)) => {},
-                                Err(TrySendError::Full(_)) => return Err(Error::Overflow),
-                            }
-                        }
-
-                        continue;
-                    }
-
-                    for event in events {
-                        if clients[idx - 1].0.send(Update::Event { id, event }).await.is_err() {
-                            clients.remove(idx - 1);
-
-                            if current == idx {
-                                current = 0;
-                            }
-                        }
+                    // Releases now go to the new target, so whatever the old one still holds
+                    // (keys, buttons, touch contacts) would stay pressed there. End it all there.
+                    if let Some(left) = left {
+                        release(left, &devices, &mut clients, &mut held, &mut current).await?;
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::BrokenPipe => {
@@ -279,12 +268,165 @@ pub async fn run(
                         let _ = sender.send(Update::DestroyDevice { id }).await;
                     }
                     devices.remove(id);
+                    held.retain(|&(device, _), _| device != id);
 
                     tracing::info!(%id, "Destroyed device");
                 }
                 Err(err) => return Err(Error::Input(err)),
             }
         }
+    }
+}
+
+/// Sends `events` from device `id` to target `idx` (0 is this machine) and records what the
+/// target now holds.
+async fn send(
+    idx: usize,
+    id: usize,
+    events: impl IntoIterator<Item = Event>,
+    devices: &Slab<Device>,
+    clients: &mut Slab<(Sender<Update>, SocketAddr)>,
+    held: &mut HashMap<(usize, usize), Held>,
+    current: &mut usize,
+) -> Result<(), Error> {
+    if idx == 0 {
+        for event in events {
+            held.entry((id, 0)).or_default().track(&event);
+
+            // We do a try_send() here rather than a "blocking" send in order to prevent deadlocks.
+            // In this scenario, the interceptor task is sending events to the main task,
+            // while the main task is simultaneously sending events back to the interceptor.
+            // This creates a classic deadlock situation where both tasks are waiting for each other.
+            match devices[id].sender.try_send(event) {
+                Ok(()) | Err(TrySendError::Closed(_)) => {}
+                Err(TrySendError::Full(_)) => return Err(Error::Overflow),
+            }
+        }
+
+        return Ok(());
+    }
+
+    for event in events {
+        let Some((sender, _)) = clients.get(idx - 1) else {
+            break;
+        };
+
+        held.entry((id, idx)).or_default().track(&event);
+
+        if sender.send(Update::Event { id, event }).await.is_err() {
+            clients.remove(idx - 1);
+            held.retain(|&(_, target), _| target != idx);
+
+            if *current == idx {
+                *current = 0;
+            }
+
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Ends everything target `idx` still holds from any device.
+async fn release(
+    idx: usize,
+    devices: &Slab<Device>,
+    clients: &mut Slab<(Sender<Update>, SocketAddr)>,
+    held: &mut HashMap<(usize, usize), Held>,
+    current: &mut usize,
+) -> Result<(), Error> {
+    let mut releases = held
+        .iter()
+        .filter(|(&(_, target), held)| target == idx && held.holds())
+        .map(|(&(id, _), held)| (id, held.release()))
+        .collect::<Vec<_>>();
+    releases.sort_by_key(|(id, _)| *id);
+
+    for (id, events) in releases {
+        send(idx, id, events, devices, clients, held, current).await?;
+    }
+
+    Ok(())
+}
+
+/// What one target has been sent from one device and not ended yet.
+#[derive(Default)]
+struct Held {
+    keys: HashSet<Key>,
+    // Multitouch slots with a contact (a tracking ID other than -1).
+    contacts: HashSet<i32>,
+    // The target's current multitouch slot. A record lives exactly as long as the target's
+    // copy of the device, and a new copy starts at slot 0.
+    slot: i32,
+}
+
+impl Held {
+    fn track(&mut self, event: &Event) {
+        match *event {
+            Event::Key(KeyEvent { key, down: true }) => {
+                self.keys.insert(key);
+            }
+            Event::Key(KeyEvent { key, down: false }) => {
+                self.keys.remove(&key);
+            }
+            Event::Abs(AbsEvent::Axis {
+                axis: AbsAxis::MtSlot,
+                value,
+            }) => self.slot = value,
+            Event::Abs(AbsEvent::Axis {
+                axis: AbsAxis::MtTrackingId,
+                value,
+            }) => {
+                if value == -1 {
+                    self.contacts.remove(&self.slot);
+                } else {
+                    self.contacts.insert(self.slot);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn holds(&self) -> bool {
+        !self.keys.is_empty() || !self.contacts.is_empty()
+    }
+
+    /// Lifts every contact, releases every key and button, and closes the frame.
+    fn release(&self) -> Vec<Event> {
+        let slot = |value| {
+            Event::Abs(AbsEvent::Axis {
+                axis: AbsAxis::MtSlot,
+                value,
+            })
+        };
+        let lift = || {
+            Event::Abs(AbsEvent::Axis {
+                axis: AbsAxis::MtTrackingId,
+                value: -1,
+            })
+        };
+
+        let mut events = Vec::new();
+
+        let mut slots = self.contacts.iter().copied().collect::<Vec<_>>();
+        slots.sort_unstable();
+        for &value in &slots {
+            events.push(slot(value));
+            events.push(lift());
+        }
+
+        // Leave the target on the slot that the device's next events assume.
+        if !slots.is_empty() {
+            events.push(slot(self.slot));
+        }
+
+        for &key in &self.keys {
+            events.push(Event::Key(KeyEvent { key, down: false }));
+        }
+
+        events.push(Event::Sync(SyncEvent::All));
+        events
     }
 }
 
