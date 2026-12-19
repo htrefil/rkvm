@@ -55,6 +55,8 @@ pub async fn run(
     let mut pressed_keys = HashSet::new();
     // What each target has been sent and not ended yet, per (device, target).
     let mut held = HashMap::<(usize, usize), Held>::new();
+    // Each device's multitouch slot, once it has reported one, whichever target got the report.
+    let mut slots = HashMap::<usize, i32>::new();
 
     let (events_sender, mut events_receiver) = mpsc::channel(1);
 
@@ -213,6 +215,14 @@ pub async fn run(
                         }
                     }
 
+                    if let Event::Abs(AbsEvent::Axis {
+                        axis: AbsAxis::MtSlot,
+                        value,
+                    }) = event
+                    {
+                        slots.insert(id, value);
+                    }
+
                     // Who to send this event to.
                     let mut idx = current;
                     // The target the input leaves, if this event switches.
@@ -250,8 +260,10 @@ pub async fn run(
                     }
 
                     if !press || propagate_switch_keys {
-                        let events = [event]
+                        let slot = catch_up(&event, slots.get(&id).copied(), held.get(&(id, idx)));
+                        let events = slot
                             .into_iter()
+                            .chain([event])
                             .chain(press.then_some(Event::Sync(SyncEvent::All)));
 
                         send(idx, id, events, &devices, &mut clients, &mut held, &mut current).await?;
@@ -269,6 +281,7 @@ pub async fn run(
                     }
                     devices.remove(id);
                     held.retain(|&(device, _), _| device != id);
+                    slots.remove(&id);
 
                     tracing::info!(%id, "Destroyed device");
                 }
@@ -351,13 +364,48 @@ async fn release(
 }
 
 /// What one target has been sent from one device and not ended yet.
+/// The slot event that a target's copy needs before `event`, if `event` belongs to a slot and the
+/// copy points at another slot than the device. A device reports its slot only when it changes,
+/// and that goes on while its events go to other targets, so a copy can fall behind; a slot event
+/// is then applied to the wrong contact. `device` is `None` until the device has reported a slot.
+fn catch_up(event: &Event, device: Option<i32>, target: Option<&Held>) -> Option<Event> {
+    let slotted = matches!(
+        event,
+        Event::Abs(AbsEvent::MtToolType { .. })
+            | Event::Abs(AbsEvent::Axis {
+                axis: AbsAxis::MtTouchMajor
+                    | AbsAxis::MtTouchMinor
+                    | AbsAxis::MtWidthMajor
+                    | AbsAxis::MtWidthMinor
+                    | AbsAxis::MtOrientation
+                    | AbsAxis::MtPositionX
+                    | AbsAxis::MtPositionY
+                    | AbsAxis::MtBlobId
+                    | AbsAxis::MtTrackingId
+                    | AbsAxis::MtPressure
+                    | AbsAxis::MtDistance
+                    | AbsAxis::MtToolX
+                    | AbsAxis::MtToolY,
+                ..
+            })
+    );
+
+    let device = device?;
+    let target = target.map_or(0, |held| held.slot);
+
+    (slotted && target != device).then_some(Event::Abs(AbsEvent::Axis {
+        axis: AbsAxis::MtSlot,
+        value: device,
+    }))
+}
+
 #[derive(Default)]
 struct Held {
     keys: HashSet<Key>,
     // Multitouch slots with a contact (a tracking ID other than -1).
     contacts: HashSet<i32>,
-    // The target's current multitouch slot. A record lives exactly as long as the target's
-    // copy of the device, and a new copy starts at slot 0.
+    // The slot that the target's copy of the device points at. A record lives exactly as long as
+    // the copy, and a new copy starts at slot 0.
     slot: i32,
 }
 
@@ -414,11 +462,6 @@ impl Held {
         for &value in &slots {
             events.push(slot(value));
             events.push(lift());
-        }
-
-        // Leave the target on the slot that the device's next events assume.
-        if !slots.is_empty() {
-            events.push(slot(self.slot));
         }
 
         for &key in &self.keys {
@@ -579,4 +622,162 @@ async fn session<S: AsyncRead + AsyncWrite + Send + Unpin>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // What the kernel keeps for a copy: the slot pointer and each slot's tracking ID. A new
+    // tracking ID in a slot that already has one is what libevdev reports as a "double tracking
+    // ID" and discards, losing that contact.
+    #[derive(Default)]
+    struct Copy {
+        slot: i32,
+        ids: HashMap<i32, i32>,
+        doubles: Vec<(i32, i32)>,
+    }
+
+    impl Copy {
+        fn apply(&mut self, event: &Event) {
+            match *event {
+                Event::Abs(AbsEvent::Axis {
+                    axis: AbsAxis::MtSlot,
+                    value,
+                }) => self.slot = value,
+                Event::Abs(AbsEvent::Axis {
+                    axis: AbsAxis::MtTrackingId,
+                    value,
+                }) => {
+                    let old = self.ids.insert(self.slot, value).unwrap_or(-1);
+                    if value != -1 && old != -1 && old != value {
+                        self.doubles.push((self.slot, value));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn contacts(&self) -> usize {
+            self.ids.values().filter(|&&id| id != -1).count()
+        }
+    }
+
+    // One device and two targets (0: this machine, 1: a client), routed as in `run`.
+    #[derive(Default)]
+    struct Sim {
+        current: usize,
+        held: HashMap<(usize, usize), Held>,
+        slots: HashMap<usize, i32>,
+        copies: [Copy; 2],
+    }
+
+    impl Sim {
+        fn deliver(&mut self, idx: usize, events: Vec<Event>) {
+            for event in events {
+                self.held.entry((0, idx)).or_default().track(&event);
+                self.copies[idx].apply(&event);
+            }
+        }
+
+        fn device(&mut self, event: Event) {
+            if let Event::Abs(AbsEvent::Axis {
+                axis: AbsAxis::MtSlot,
+                value,
+            }) = event
+            {
+                self.slots.insert(0, value);
+            }
+
+            let idx = self.current;
+            let slot = catch_up(
+                &event,
+                self.slots.get(&0).copied(),
+                self.held.get(&(0, idx)),
+            );
+            self.deliver(idx, slot.into_iter().chain([event]).collect());
+        }
+
+        fn switch(&mut self, to: usize) {
+            let left = self.current;
+            self.current = to;
+            let events = match self.held.get(&(0, left)) {
+                Some(held) if held.holds() => held.release(),
+                _ => return,
+            };
+            self.deliver(left, events);
+        }
+    }
+
+    fn slot(value: i32) -> Event {
+        Event::Abs(AbsEvent::Axis {
+            axis: AbsAxis::MtSlot,
+            value,
+        })
+    }
+
+    fn id(value: i32) -> Event {
+        Event::Abs(AbsEvent::Axis {
+            axis: AbsAxis::MtTrackingId,
+            value,
+        })
+    }
+
+    fn x(value: i32) -> Event {
+        Event::Abs(AbsEvent::Axis {
+            axis: AbsAxis::MtPositionX,
+            value,
+        })
+    }
+
+    fn syn() -> Event {
+        Event::Sync(SyncEvent::All)
+    }
+
+    // 2026-12-19, round 4: two fingers rest on the laptop, the input goes to the client, the
+    // fingers lift there (the device ends on slot 0), the input comes back, and a one-finger
+    // touch followed by a second finger lands on the laptop.
+    #[test]
+    fn copy_follows_the_device_slot_after_a_round_trip() {
+        let mut sim = Sim::default();
+
+        for event in [id(100), slot(1), id(101), syn()] {
+            sim.device(event);
+        }
+
+        sim.switch(1);
+        assert_eq!(sim.copies[0].contacts(), 0, "release lifted both contacts");
+
+        for event in [id(-1), slot(0), id(-1), syn()] {
+            sim.device(event);
+        }
+
+        sim.switch(0);
+
+        for event in [id(102), x(5), syn(), id(-1), syn(), id(103), syn()] {
+            sim.device(event);
+        }
+        for event in [slot(1), id(104), syn(), slot(0), x(6), syn()] {
+            sim.device(event);
+        }
+
+        assert_eq!(sim.copies[0].doubles, [], "laptop copy");
+        assert_eq!(sim.copies[1].doubles, [], "client copy");
+        assert_eq!(sim.copies[0].ids.get(&0), Some(&103));
+        assert_eq!(sim.copies[0].ids.get(&1), Some(&104));
+    }
+
+    // Until the device reports a slot, nothing is known about it, so nothing is added.
+    #[test]
+    fn no_catch_up_before_the_device_reports_a_slot() {
+        let mut sim = Sim::default();
+
+        sim.switch(1);
+        for event in [id(7), x(1), syn()] {
+            sim.device(event);
+        }
+
+        assert_eq!(sim.copies[1].slot, 0);
+        assert_eq!(sim.copies[1].ids.get(&0), Some(&7));
+    }
 }
