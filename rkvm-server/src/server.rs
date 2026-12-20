@@ -1,5 +1,5 @@
 use rand::rngs::SysError;
-use rkvm_input::abs::{AbsAxis, AbsEvent, AbsInfo};
+use rkvm_input::abs::{AbsAxis, AbsEvent, AbsInfo, ToolType};
 use rkvm_input::bus::BusType;
 use rkvm_input::event::Event;
 use rkvm_input::key::{Key, KeyEvent};
@@ -55,8 +55,8 @@ pub async fn run(
     let mut pressed_keys = HashSet::new();
     // What each target has been sent and not ended yet, per (device, target).
     let mut held = HashMap::<(usize, usize), Held>::new();
-    // Each device's multitouch slot, once it has reported one, whichever target got the report.
-    let mut slots = HashMap::<usize, i32>::new();
+    // What each multitouch device has reported, whichever target got the report.
+    let mut mts = HashMap::<usize, Mt>::new();
 
     let (events_sender, mut events_receiver) = mpsc::channel(1);
 
@@ -215,13 +215,7 @@ pub async fn run(
                         }
                     }
 
-                    if let Event::Abs(AbsEvent::Axis {
-                        axis: AbsAxis::MtSlot,
-                        value,
-                    }) = event
-                    {
-                        slots.insert(id, value);
-                    }
+                    mts.entry(id).or_default().observe(&event);
 
                     // Who to send this event to.
                     let mut idx = current;
@@ -260,10 +254,11 @@ pub async fn run(
                     }
 
                     if !press || propagate_switch_keys {
-                        let slot = catch_up(&event, slots.get(&id).copied(), held.get(&(id, idx)));
-                        let events = slot
+                        let (before, after) = mts[&id].catch_up(&event, held.get(&(id, idx)));
+                        let events = before
                             .into_iter()
                             .chain([event])
+                            .chain(after)
                             .chain(press.then_some(Event::Sync(SyncEvent::All)));
 
                         send(idx, id, events, &devices, &mut clients, &mut held, &mut current).await?;
@@ -281,7 +276,7 @@ pub async fn run(
                     }
                     devices.remove(id);
                     held.retain(|&(device, _), _| device != id);
-                    slots.remove(&id);
+                    mts.remove(&id);
 
                     tracing::info!(%id, "Destroyed device");
                 }
@@ -364,39 +359,93 @@ async fn release(
 }
 
 /// What one target has been sent from one device and not ended yet.
-/// The slot event that a target's copy needs before `event`, if `event` belongs to a slot and the
-/// copy points at another slot than the device. A device reports its slot only when it changes,
-/// and that goes on while its events go to other targets, so a copy can fall behind; a slot event
-/// is then applied to the wrong contact. `device` is `None` until the device has reported a slot.
-fn catch_up(event: &Event, device: Option<i32>, target: Option<&Held>) -> Option<Event> {
-    let slotted = matches!(
-        event,
-        Event::Abs(AbsEvent::MtToolType { .. })
-            | Event::Abs(AbsEvent::Axis {
-                axis: AbsAxis::MtTouchMajor
-                    | AbsAxis::MtTouchMinor
-                    | AbsAxis::MtWidthMajor
-                    | AbsAxis::MtWidthMinor
-                    | AbsAxis::MtOrientation
-                    | AbsAxis::MtPositionX
-                    | AbsAxis::MtPositionY
-                    | AbsAxis::MtBlobId
-                    | AbsAxis::MtTrackingId
-                    | AbsAxis::MtPressure
-                    | AbsAxis::MtDistance
-                    | AbsAxis::MtToolX
-                    | AbsAxis::MtToolY,
-                ..
-            })
-    );
+/// What a multitouch device has reported, whichever target got the report: its slot, once it has
+/// reported one, and the tool type in each slot. A device reports a slot or a slot's value only
+/// when it changes, and that goes on while its events go to other targets, so a target's copy can
+/// fall behind. Until the device reports a slot, no slot event reaches any copy, so every copy is
+/// at its own slot 0, and what the device reports is kept as slot 0's.
+#[derive(Default)]
+struct Mt {
+    slot: Option<i32>,
+    tools: HashMap<i32, ToolType>,
+}
 
-    let device = device?;
-    let target = target.map_or(0, |held| held.slot);
+impl Mt {
+    fn observe(&mut self, event: &Event) {
+        match *event {
+            Event::Abs(AbsEvent::Axis {
+                axis: AbsAxis::MtSlot,
+                value,
+            }) => self.slot = Some(value),
+            Event::Abs(AbsEvent::MtToolType { value }) => {
+                self.tools.insert(self.slot.unwrap_or(0), value);
+            }
+            _ => {}
+        }
+    }
 
-    (slotted && target != device).then_some(Event::Abs(AbsEvent::Axis {
-        axis: AbsAxis::MtSlot,
-        value: device,
-    }))
+    /// The events a target's copy needs before and after `event` to stay in step with the device.
+    ///
+    /// - Before: the device's slot, if `event` belongs to a slot and the copy points at another
+    ///   one. Otherwise the event is applied to the wrong contact.
+    /// - After: the device's tool type in that slot, if `event` starts a contact and the copy's
+    ///   differs. A copy keeps a slot's tool type after the contact lifts, so a palm that ended on
+    ///   this target while the change back to finger went to another one would make every later
+    ///   contact in that slot a palm here (libinput ignores those).
+    ///
+    /// No slot event is added until the device has reported a slot, since the server can't know it
+    /// before then.
+    fn catch_up(&self, event: &Event, target: Option<&Held>) -> (Option<Event>, Option<Event>) {
+        let device = self.slot.unwrap_or(0);
+
+        let slotted = matches!(
+            event,
+            Event::Abs(AbsEvent::MtToolType { .. })
+                | Event::Abs(AbsEvent::Axis {
+                    axis: AbsAxis::MtTouchMajor
+                        | AbsAxis::MtTouchMinor
+                        | AbsAxis::MtWidthMajor
+                        | AbsAxis::MtWidthMinor
+                        | AbsAxis::MtOrientation
+                        | AbsAxis::MtPositionX
+                        | AbsAxis::MtPositionY
+                        | AbsAxis::MtBlobId
+                        | AbsAxis::MtTrackingId
+                        | AbsAxis::MtPressure
+                        | AbsAxis::MtDistance
+                        | AbsAxis::MtToolX
+                        | AbsAxis::MtToolY,
+                    ..
+                })
+        );
+        let starts = matches!(
+            event,
+            Event::Abs(AbsEvent::Axis {
+                axis: AbsAxis::MtTrackingId,
+                value,
+            }) if *value != -1
+        );
+
+        let slot = target.map_or(0, |held| held.slot);
+        let before = (slotted && self.slot.is_some() && slot != device).then_some(Event::Abs(
+            AbsEvent::Axis {
+                axis: AbsAxis::MtSlot,
+                value: device,
+            },
+        ));
+
+        let copy = target
+            .and_then(|held| held.tools.get(&device).copied())
+            .unwrap_or(ToolType::Finger);
+        let after = self
+            .tools
+            .get(&device)
+            .copied()
+            .filter(|&tool| starts && tool != copy)
+            .map(|value| Event::Abs(AbsEvent::MtToolType { value }));
+
+        (before, after)
+    }
 }
 
 #[derive(Default)]
@@ -407,6 +456,9 @@ struct Held {
     // The slot that the target's copy of the device points at. A record lives exactly as long as
     // the copy, and a new copy starts at slot 0.
     slot: i32,
+    // The tool type in each slot of the copy, where one has been sent; a new copy has a finger in
+    // every slot. Lifting a contact doesn't change it.
+    tools: HashMap<i32, ToolType>,
 }
 
 impl Held {
@@ -422,6 +474,9 @@ impl Held {
                 axis: AbsAxis::MtSlot,
                 value,
             }) => self.slot = value,
+            Event::Abs(AbsEvent::MtToolType { value }) => {
+                self.tools.insert(self.slot, value);
+            }
             Event::Abs(AbsEvent::Axis {
                 axis: AbsAxis::MtTrackingId,
                 value,
@@ -628,13 +683,14 @@ async fn session<S: AsyncRead + AsyncWrite + Send + Unpin>(
 mod tests {
     use super::*;
 
-    // What the kernel keeps for a copy: the slot pointer and each slot's tracking ID. A new
-    // tracking ID in a slot that already has one is what libevdev reports as a "double tracking
-    // ID" and discards, losing that contact.
+    // What the kernel keeps for a copy: the slot pointer and each slot's tracking ID and tool type.
+    // A new tracking ID in a slot that already has one is what libevdev reports as a "double
+    // tracking ID" and discards, losing that contact.
     #[derive(Default)]
     struct Copy {
         slot: i32,
         ids: HashMap<i32, i32>,
+        tools: HashMap<i32, ToolType>,
         doubles: Vec<(i32, i32)>,
     }
 
@@ -654,8 +710,15 @@ mod tests {
                         self.doubles.push((self.slot, value));
                     }
                 }
+                Event::Abs(AbsEvent::MtToolType { value }) => {
+                    self.tools.insert(self.slot, value);
+                }
                 _ => {}
             }
+        }
+
+        fn tool(&self, slot: i32) -> ToolType {
+            self.tools.get(&slot).copied().unwrap_or(ToolType::Finger)
         }
 
         fn contacts(&self) -> usize {
@@ -668,7 +731,7 @@ mod tests {
     struct Sim {
         current: usize,
         held: HashMap<(usize, usize), Held>,
-        slots: HashMap<usize, i32>,
+        mt: Mt,
         copies: [Copy; 2],
     }
 
@@ -681,21 +744,14 @@ mod tests {
         }
 
         fn device(&mut self, event: Event) {
-            if let Event::Abs(AbsEvent::Axis {
-                axis: AbsAxis::MtSlot,
-                value,
-            }) = event
-            {
-                self.slots.insert(0, value);
-            }
+            self.mt.observe(&event);
 
             let idx = self.current;
-            let slot = catch_up(
-                &event,
-                self.slots.get(&0).copied(),
-                self.held.get(&(0, idx)),
+            let (before, after) = self.mt.catch_up(&event, self.held.get(&(0, idx)));
+            self.deliver(
+                idx,
+                before.into_iter().chain([event]).chain(after).collect(),
             );
-            self.deliver(idx, slot.into_iter().chain([event]).collect());
         }
 
         fn switch(&mut self, to: usize) {
@@ -728,6 +784,10 @@ mod tests {
             axis: AbsAxis::MtPositionX,
             value,
         })
+    }
+
+    fn tool(value: ToolType) -> Event {
+        Event::Abs(AbsEvent::MtToolType { value })
     }
 
     fn syn() -> Event {
@@ -779,5 +839,87 @@ mod tests {
 
         assert_eq!(sim.copies[1].slot, 0);
         assert_eq!(sim.copies[1].ids.get(&0), Some(&7));
+    }
+
+    // 2026-12-20: a palm ends on the laptop (hid-multitouch reports it as a palm, then lifts it),
+    // so the laptop copy's slot 0 says palm. The next finger in slot 0 lands on the client, and
+    // the change back to finger goes there. Back on the laptop, every contact in slot 0 would be a
+    // palm to libinput: one finger does nothing, and a second one moves the pointer.
+    #[test]
+    fn contact_starts_with_the_device_tool_type() {
+        let mut sim = Sim::default();
+
+        // A two-finger touch, so the server knows the device's slot.
+        for event in [id(1), slot(1), id(2), syn(), id(-1), slot(0), id(-1), syn()] {
+            sim.device(event);
+        }
+
+        for event in [id(3), tool(ToolType::Palm), syn(), id(-1), syn()] {
+            sim.device(event);
+        }
+        assert_eq!(sim.copies[0].tool(0), ToolType::Palm);
+
+        sim.switch(1);
+        for event in [id(4), tool(ToolType::Finger), syn(), id(-1), syn()] {
+            sim.device(event);
+        }
+
+        sim.switch(0);
+        for event in [id(5), x(1), syn()] {
+            sim.device(event);
+        }
+
+        assert_eq!(sim.copies[0].tool(0), ToolType::Finger, "laptop copy");
+        assert_eq!(sim.copies[0].ids.get(&0), Some(&5));
+        assert_eq!(sim.copies[1].tool(0), ToolType::Finger, "client copy");
+    }
+
+    // The same, right after the server starts: a touchpad reports a slot only on its first
+    // multi-finger touch, so one-finger use and a palm never tell the server the slot.
+    #[test]
+    fn contact_starts_with_the_device_tool_type_before_a_slot_is_known() {
+        let mut sim = Sim::default();
+
+        for event in [id(3), tool(ToolType::Palm), syn(), id(-1), syn()] {
+            sim.device(event);
+        }
+        sim.switch(1);
+        for event in [id(4), tool(ToolType::Finger), syn(), id(-1), syn()] {
+            sim.device(event);
+        }
+        sim.switch(0);
+        for event in [id(5), x(1), syn()] {
+            sim.device(event);
+        }
+
+        assert_eq!(sim.copies[0].tool(0), ToolType::Finger, "laptop copy");
+        assert_eq!(
+            sim.copies[0].slot, 0,
+            "no slot event before the device reports one"
+        );
+    }
+
+    // A contact that starts as a palm stays a palm: the device's own report follows the catch-up.
+    #[test]
+    fn a_new_palm_overrides_the_catch_up() {
+        let mut sim = Sim::default();
+
+        for event in [id(1), slot(1), id(2), syn(), id(-1), slot(0), id(-1), syn()] {
+            sim.device(event);
+        }
+        for event in [id(3), tool(ToolType::Palm), syn(), id(-1), syn()] {
+            sim.device(event);
+        }
+
+        sim.switch(1);
+        for event in [id(4), tool(ToolType::Finger), syn(), id(-1), syn()] {
+            sim.device(event);
+        }
+        sim.switch(0);
+        for event in [id(5), tool(ToolType::Palm), syn()] {
+            sim.device(event);
+        }
+
+        assert_eq!(sim.copies[0].tool(0), ToolType::Palm);
     }
 }
