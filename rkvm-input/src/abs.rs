@@ -169,7 +169,7 @@ pub struct AbsInfo {
     pub resolution: i32,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum ToolType {
     Finger,
     Pen,
