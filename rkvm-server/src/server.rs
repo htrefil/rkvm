@@ -244,6 +244,7 @@ pub async fn run(
                         continue;
                     }
 
+                    let closes = matches!(event, Event::Sync(SyncEvent::All));
                     let events = [event]
                         .into_iter()
                         .chain(press.then_some(Event::Sync(SyncEvent::All)));
@@ -272,6 +273,16 @@ pub async fn run(
                                 current = 0;
                             }
                         }
+                    }
+
+                    // The interceptor writes the events it doesn't model (MSC_TIMESTAMP, MSC_SCAN, key
+                    // repeats) straight to this machine's copy of the device, whichever target gets the
+                    // frame. When the frame goes to a client, close it on the copy too: the kernel
+                    // resets the device's timestamp only at SYN_REPORT, so otherwise the copy's events
+                    // carry a stamp that can be minutes old. Best effort: if the channel is full, the
+                    // next frame's does the same.
+                    if closes {
+                        let _ = devices[id].sender.try_send(Event::Sync(SyncEvent::All));
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::BrokenPipe => {
